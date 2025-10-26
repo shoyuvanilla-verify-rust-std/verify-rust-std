@@ -252,17 +252,21 @@ use core::intrinsics::abort;
 #[cfg(not(no_global_oom_handling))]
 use core::iter;
 use core::marker::{PhantomData, Unsize};
-use core::mem::{self, ManuallyDrop, align_of_val_raw};
+use core::mem::{self, align_of_val_raw, ManuallyDrop};
 use core::num::NonZeroUsize;
 use core::ops::{CoerceUnsized, Deref, DerefMut, DerefPure, DispatchFromDyn, LegacyReceiver};
 use core::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(not(no_global_oom_handling))]
 use core::pin::Pin;
 use core::pin::PinCoerceUnsized;
-use core::ptr::{self, NonNull, drop_in_place};
+use core::ptr::{self, drop_in_place, NonNull};
 #[cfg(not(no_global_oom_handling))]
 use core::slice::from_raw_parts_mut;
 use core::{borrow, fmt, hint};
+
+#[cfg(kani)]
+use core::{kani, ub_checks};
+use safety::{ensures, requires};
 
 #[cfg(not(no_global_oom_handling))]
 use crate::alloc::handle_alloc_error;
@@ -290,7 +294,11 @@ fn rc_inner_layout_for_value_layout(layout: Layout) -> Layout {
     // Previously, layout was calculated on the expression
     // `&*(ptr as *const RcInner<T>)`, but this created a misaligned
     // reference (see #54908).
-    Layout::new::<RcInner<()>>().extend(layout).unwrap().0.pad_to_align()
+    Layout::new::<RcInner<()>>()
+        .extend(layout)
+        .unwrap()
+        .0
+        .pad_to_align()
 }
 
 /// A single-threaded reference-counting pointer. 'Rc' stands for 'Reference
@@ -366,7 +374,11 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
 
     #[inline]
     unsafe fn from_inner_in(ptr: NonNull<RcInner<T>>, alloc: A) -> Self {
-        Self { ptr, phantom: PhantomData, alloc }
+        Self {
+            ptr,
+            phantom: PhantomData,
+            alloc,
+        }
     }
 
     #[inline]
@@ -380,7 +392,10 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
         // Reconstruct the "strong weak" pointer and drop it when this
         // variable goes out of scope. This ensures that the memory is
         // deallocated even if the destructor of `T` panics.
-        let _weak = Weak { ptr: self.ptr, alloc: &self.alloc };
+        let _weak = Weak {
+            ptr: self.ptr,
+            alloc: &self.alloc,
+        };
 
         // Destroy the contained object.
         // We cannot use `get_mut_unchecked` here, because `self.alloc` is borrowed.
@@ -402,6 +417,9 @@ impl<T> Rc<T> {
     /// ```
     #[cfg(not(no_global_oom_handling))]
     #[stable(feature = "rust1", since = "1.0.0")]
+    // #[ensures(|result| {
+    //     result.
+    // })]
     pub fn new(value: T) -> Rc<T> {
         // There is an implicit weak pointer owned by all the strong
         // pointers, which ensures that the weak destructor never frees
@@ -409,8 +427,12 @@ impl<T> Rc<T> {
         // if the weak pointer is stored inside the strong one.
         unsafe {
             Self::from_inner(
-                Box::leak(Box::new(RcInner { strong: Cell::new(1), weak: Cell::new(1), value }))
-                    .into(),
+                Box::leak(Box::new(RcInner {
+                    strong: Cell::new(1),
+                    weak: Cell::new(1),
+                    value,
+                }))
+                .into(),
             )
         }
     }
@@ -791,7 +813,10 @@ impl<T, A: Allocator> Rc<T, A> {
         let uninit_ptr: NonNull<_> = (unsafe { &mut *uninit_raw_ptr }).into();
         let init_ptr: NonNull<RcInner<T>> = uninit_ptr.cast();
 
-        let weak = Weak { ptr: init_ptr, alloc };
+        let weak = Weak {
+            ptr: init_ptr,
+            alloc,
+        };
 
         // It's important we don't give up ownership of the weak pointer, or
         // else the memory might be freed by the time `data_fn` returns. If
@@ -842,7 +867,11 @@ impl<T, A: Allocator> Rc<T, A> {
         // the allocation while the strong destructor is running, even
         // if the weak pointer is stored inside the strong one.
         let (ptr, alloc) = Box::into_unique(Box::try_new_in(
-            RcInner { strong: Cell::new(1), weak: Cell::new(1), value },
+            RcInner {
+                strong: Cell::new(1),
+                weak: Cell::new(1),
+                value,
+            },
             alloc,
         )?);
         Ok(unsafe { Self::from_inner_in(ptr.into(), alloc) })
@@ -972,7 +1001,10 @@ impl<T, A: Allocator> Rc<T, A> {
             // pointer while also handling drop logic by just crafting a
             // fake Weak.
             this.inner().dec_strong();
-            let _weak = Weak { ptr: this.ptr, alloc };
+            let _weak = Weak {
+                ptr: this.ptr,
+                alloc,
+            };
             Ok(val)
         } else {
             Err(this)
@@ -1318,6 +1350,8 @@ impl<T: ?Sized> Rc<T> {
     /// ```
     #[inline]
     #[stable(feature = "rc_raw", since = "1.17.0")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
+    #[ensures(|result| verify::is_valid_rc(result) && Rc::as_ptr(result) == ptr)]
     pub unsafe fn from_raw(ptr: *const T) -> Self {
         unsafe { Self::from_raw_in(ptr, Global) }
     }
@@ -1378,6 +1412,12 @@ impl<T: ?Sized> Rc<T> {
     /// ```
     #[inline]
     #[stable(feature = "rc_mutate_strong_count", since = "1.53.0")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
+    #[ensures(|_| {
+        let old_strong = old(Rc::strong_count(&Rc::from_raw(ptr)));
+        let strong = Rc::strong_count(&Rc::from_raw(ptr));
+        strong == old_strong.wrapping_add(1)
+    })]
     pub unsafe fn increment_strong_count(ptr: *const T) {
         unsafe { Self::increment_strong_count_in(ptr, Global) }
     }
@@ -1415,6 +1455,11 @@ impl<T: ?Sized> Rc<T> {
     /// ```
     #[inline]
     #[stable(feature = "rc_mutate_strong_count", since = "1.53.0")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
+    #[ensures(|_| {
+        let old_count = old(Rc::strong_count(&Rc::from_raw(ptr)));
+        old_count <= 1 || Rc::strong_count(&Rc::from_raw(ptr)) == old_count - 1
+    })]
     pub unsafe fn decrement_strong_count(ptr: *const T) {
         unsafe { Self::decrement_strong_count_in(ptr, Global) }
     }
@@ -1555,6 +1600,8 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// }
     /// ```
     #[unstable(feature = "allocator_api", issue = "32838")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
+    #[ensures(|result| verify::is_valid_rc(result) && Rc::as_ptr(result) == ptr)]
     pub unsafe fn from_raw_in(ptr: *const T, alloc: A) -> Self {
         let offset = unsafe { data_offset(ptr) };
 
@@ -1585,7 +1632,10 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
         this.inner().inc_weak();
         // Make sure we do not create a dangling Weak
         debug_assert!(!is_dangling(this.ptr.as_ptr()));
-        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
+        Weak {
+            ptr: this.ptr,
+            alloc: this.alloc.clone(),
+        }
     }
 
     /// Gets the number of [`Weak`] pointers to this allocation.
@@ -1659,6 +1709,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// ```
     #[inline]
     #[unstable(feature = "allocator_api", issue = "32838")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
     pub unsafe fn increment_strong_count_in(ptr: *const T, alloc: A)
     where
         A: Clone,
@@ -1705,6 +1756,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// ```
     #[inline]
     #[unstable(feature = "allocator_api", issue = "32838")]
+    #[requires(verify::is_valid_rc_ptr(ptr))]
     pub unsafe fn decrement_strong_count_in(ptr: *const T, alloc: A) {
         unsafe { drop(Rc::from_raw_in(ptr, alloc)) };
     }
@@ -1743,7 +1795,11 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     #[inline]
     #[stable(feature = "rc_unique", since = "1.4.0")]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
-        if Rc::is_unique(this) { unsafe { Some(Rc::get_mut_unchecked(this)) } } else { None }
+        if Rc::is_unique(this) {
+            unsafe { Some(Rc::get_mut_unchecked(this)) }
+        } else {
+            None
+        }
     }
 
     /// Returns a mutable reference into the given `Rc`,
@@ -1808,6 +1864,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// ```
     #[inline]
     #[unstable(feature = "get_mut_unchecked", issue = "63292")]
+    #[requires(ub_checks::can_dereference(this.ptr.as_ptr()))]
     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
         // We are careful to *not* create a reference covering the "count" fields, as
         // this would conflict with accesses to the reference counts (e.g. by `Weak`).
@@ -2041,6 +2098,7 @@ impl<A: Allocator> Rc<dyn Any, A> {
     /// [`downcast`]: Self::downcast
     #[inline]
     #[unstable(feature = "downcast_unchecked", issue = "90850")]
+    #[requires((*self).is::<T>())]
     pub unsafe fn downcast_unchecked<T: Any>(self) -> Rc<T, A> {
         unsafe {
             let (ptr, alloc) = Rc::into_inner_with_allocator(self);
@@ -2195,7 +2253,12 @@ impl<T> Rc<[T]> {
             // Pointer to first element
             let elems = (&raw mut (*ptr).value) as *mut T;
 
-            let mut guard = Guard { mem: NonNull::new_unchecked(mem), elems, layout, n_elems: 0 };
+            let mut guard = Guard {
+                mem: NonNull::new_unchecked(mem),
+                elems,
+                layout,
+                n_elems: 0,
+            };
 
             for (i, item) in iter.enumerate() {
                 ptr::write(elems.add(i), item);
@@ -2362,7 +2425,11 @@ impl<T: Default> Default for Rc<T> {
             Self::from_inner(
                 Box::leak(Box::write(
                     Box::new_uninit(),
-                    RcInner { strong: Cell::new(1), weak: Cell::new(1), value: T::default() },
+                    RcInner {
+                        strong: Cell::new(1),
+                        weak: Cell::new(1),
+                        value: T::default(),
+                    },
                 ))
                 .into(),
             )
@@ -3051,7 +3118,10 @@ impl<T> Weak<T> {
     #[rustc_const_stable(feature = "const_weak_new", since = "1.73.0")]
     #[must_use]
     pub const fn new() -> Weak<T> {
-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc: Global }
+        Weak {
+            ptr: NonNull::without_provenance(NonZeroUsize::MAX),
+            alloc: Global,
+        }
     }
 }
 
@@ -3073,7 +3143,10 @@ impl<T, A: Allocator> Weak<T, A> {
     #[inline]
     #[unstable(feature = "allocator_api", issue = "32838")]
     pub fn new_in(alloc: A) -> Weak<T, A> {
-        Weak { ptr: NonNull::without_provenance(NonZeroUsize::MAX), alloc }
+        Weak {
+            ptr: NonNull::without_provenance(NonZeroUsize::MAX),
+            alloc,
+        }
     }
 }
 
@@ -3321,7 +3394,10 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
         };
 
         // SAFETY: we now have recovered the original Weak pointer, so can create the Weak.
-        Weak { ptr: unsafe { NonNull::new_unchecked(ptr) }, alloc }
+        Weak {
+            ptr: unsafe { NonNull::new_unchecked(ptr) },
+            alloc,
+        }
     }
 
     /// Attempts to upgrade the `Weak` pointer to an [`Rc`], delaying
@@ -3372,7 +3448,11 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
     #[must_use]
     #[stable(feature = "weak_counts", since = "1.41.0")]
     pub fn strong_count(&self) -> usize {
-        if let Some(inner) = self.inner() { inner.strong() } else { 0 }
+        if let Some(inner) = self.inner() {
+            inner.strong()
+        } else {
+            0
+        }
     }
 
     /// Gets the number of `Weak` pointers pointing to this allocation.
@@ -3404,7 +3484,10 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
             // is dropped, the data field will be dropped in-place).
             Some(unsafe {
                 let ptr = self.ptr.as_ptr();
-                WeakInner { strong: &(*ptr).strong, weak: &(*ptr).weak }
+                WeakInner {
+                    strong: &(*ptr).strong,
+                    weak: &(*ptr).weak,
+                }
             })
         }
     }
@@ -3483,14 +3566,19 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Weak<T, A> {
     /// assert!(other_weak_foo.upgrade().is_none());
     /// ```
     fn drop(&mut self) {
-        let inner = if let Some(inner) = self.inner() { inner } else { return };
+        let inner = if let Some(inner) = self.inner() {
+            inner
+        } else {
+            return;
+        };
 
         inner.dec_weak();
         // the weak count starts at 1, and will only go to zero if all
         // the strong pointers have disappeared.
         if inner.weak() == 0 {
             unsafe {
-                self.alloc.deallocate(self.ptr.cast(), Layout::for_value_raw(self.ptr.as_ptr()));
+                self.alloc
+                    .deallocate(self.ptr.cast(), Layout::for_value_raw(self.ptr.as_ptr()));
             }
         }
     }
@@ -3514,7 +3602,10 @@ impl<T: ?Sized, A: Allocator + Clone> Clone for Weak<T, A> {
         if let Some(inner) = self.inner() {
             inner.inc_weak()
         }
-        Weak { ptr: self.ptr, alloc: self.alloc.clone() }
+        Weak {
+            ptr: self.ptr,
+            alloc: self.alloc.clone(),
+        }
     }
 }
 
@@ -4024,7 +4115,12 @@ impl<T, A: Allocator> UniqueRc<T, A> {
             },
             alloc,
         ));
-        Self { ptr: ptr.into(), _marker: PhantomData, _marker2: PhantomData, alloc }
+        Self {
+            ptr: ptr.into(),
+            _marker: PhantomData,
+            _marker2: PhantomData,
+            alloc,
+        }
     }
 }
 
@@ -4066,7 +4162,10 @@ impl<T: ?Sized, A: Allocator + Clone> UniqueRc<T, A> {
         unsafe {
             this.ptr.as_ref().inc_weak();
         }
-        Weak { ptr: this.ptr, alloc: this.alloc.clone() }
+        Weak {
+            ptr: this.ptr,
+            alloc: this.alloc.clone(),
+        }
     }
 }
 
@@ -4101,7 +4200,8 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for UniqueRc<T, A> {
             self.ptr.as_ref().dec_weak();
 
             if self.ptr.as_ref().weak() == 0 {
-                self.alloc.deallocate(self.ptr.cast(), Layout::for_value_raw(self.ptr.as_ptr()));
+                self.alloc
+                    .deallocate(self.ptr.cast(), Layout::for_value_raw(self.ptr.as_ptr()));
             }
         }
     }
@@ -4132,7 +4232,11 @@ impl<T: ?Sized, A: Allocator> UniqueRcUninit<T, A> {
                 |mem| mem.with_metadata_of(ptr::from_ref(for_value) as *const RcInner<T>),
             )
         };
-        Self { ptr: NonNull::new(ptr).unwrap(), layout_for_value: layout, alloc: Some(alloc) }
+        Self {
+            ptr: NonNull::new(ptr).unwrap(),
+            layout_for_value: layout,
+            alloc: Some(alloc),
+        }
     }
 
     /// Returns the pointer to be written into to initialize the [`Rc`].
@@ -4168,6 +4272,147 @@ impl<T: ?Sized, A: Allocator> Drop for UniqueRcUninit<T, A> {
                 self.ptr.cast(),
                 rc_inner_layout_for_value_layout(self.layout_for_value),
             );
+        }
+    }
+}
+
+#[cfg(kani)]
+#[unstable(feature = "kani", issue = "none")]
+mod verify {
+    use super::*;
+
+    pub(super) fn is_valid_rc_ptr<T: ?Sized>(ptr: *const T) -> bool {
+        if !ub_checks::can_dereference(ptr) {
+            return false;
+        }
+
+        let Some(rc_inner_addr) = ptr.addr().checked_sub(unsafe { data_offset(ptr) }) else {
+            return false;
+        };
+
+        // We can use the metadata of `*const T` for `*mut RcInner<T>`, because..
+        // - if `T` is `Sized`, so is `RcInner<T>` and their metadata is `()`.
+        // - if `T` is not `Sized`, `RcInner<T>` is not sized either, and its metadata is
+        //   the metadata of its last field, `T`.
+        let (_, metadata) = ptr.to_raw_parts();
+        let rc_inner_ptr: *mut RcInner<T> =
+            core::ptr::from_raw_parts_mut(rc_inner_addr as *mut (), metadata);
+
+        if !ub_checks::can_dereference(rc_inner_ptr) {
+            return false;
+        }
+
+        let strong = unsafe { (*rc_inner_ptr).strong.as_ptr() };
+        let weak = unsafe { (*rc_inner_ptr).weak.as_ptr() };
+
+        ub_checks::can_dereference(strong)
+            && ub_checks::can_write(strong)
+            && ub_checks::can_dereference(weak)
+            && ub_checks::can_write(weak)
+            && unsafe { *strong > 0 }
+    }
+
+    pub(super) fn is_valid_rc<T: ?Sized, A: Allocator>(rc: &Rc<T, A>) -> bool {
+        if !ub_checks::can_dereference(rc.ptr.as_ptr()) {
+            return false;
+        }
+
+        let inner = rc.inner();
+        let strong = inner.strong.as_ptr();
+        let weak = inner.weak.as_ptr();
+
+        ub_checks::can_dereference(strong)
+            && ub_checks::can_write(strong)
+            && ub_checks::can_dereference(weak)
+            && ub_checks::can_write(weak)
+            && unsafe { *strong > 0 }
+    }
+
+    impl<T: kani::Arbitrary> kani::Arbitrary for Rc<T> {
+        fn any() -> Self {
+            let res = Rc::new(kani::any::<T>());
+            let inner = res.inner();
+            inner.strong.set(kani::any_where(|x| *x > 0));
+            inner.weak.set(kani::any_where(|x| *x > 0));
+            res
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::from_raw)]
+    fn rc_check_from_raw() {
+        let ptr = Rc::into_raw(kani::any::<Rc<u32>>());
+        let _from_raw = unsafe { Rc::from_raw(ptr) };
+    }
+
+    #[kani::proof_for_contract(Rc::increment_strong_count)]
+    #[kani::stub_verified(Rc::from_raw_in)]
+    fn rc_check_increment_strong_count() {
+        let ptr = Rc::into_raw(kani::any::<Rc<u32>>());
+        unsafe {
+            Rc::increment_strong_count(ptr);
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::decrement_strong_count)]
+    #[kani::stub_verified(Rc::from_raw_in)]
+    fn rc_check_decrement_strong_count() {
+        let ptr = Rc::into_raw(kani::any::<Rc<u32>>());
+        unsafe {
+            Rc::decrement_strong_count(ptr);
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::from_raw_in)]
+    fn rc_check_from_raw_in() {
+        let x = kani::any::<Rc<u32>>();
+        let ptr = Rc::into_raw(x);
+        let _from_raw = unsafe { Rc::from_raw_in(ptr, Global) };
+    }
+
+    #[kani::proof_for_contract(Rc::increment_strong_count_in)]
+    #[kani::stub_verified(Rc::from_raw_in)]
+    fn rc_check_increment_strong_count_in() {
+        let x = kani::any::<Rc<u32>>();
+        let strong = Rc::strong_count(&x);
+        let ptr = Rc::into_raw(x);
+        unsafe {
+            Rc::increment_strong_count_in(ptr, Global);
+            kani::assert(
+                Rc::strong_count(&Rc::from_raw(ptr)) == strong.wrapping_add(1),
+                "strong count is increased by 1",
+            );
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::decrement_strong_count_in)]
+    #[kani::stub_verified(Rc::from_raw_in)]
+    fn rc_check_decrement_strong_count_in() {
+        let x = kani::any::<Rc<u32>>();
+        let strong = Rc::strong_count(&x);
+        let ptr = Rc::into_raw(x);
+        unsafe {
+            Rc::decrement_strong_count_in(ptr, Global);
+            kani::assert(
+                strong <= 1 || Rc::strong_count(&Rc::from_raw(ptr)) == strong - 1,
+                "strong count is decreased by 1",
+            );
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::get_mut_unchecked)]
+    fn rc_check_get_mut_unchecked() {
+        let mut x = kani::any::<Rc<u32>>();
+        unsafe {
+            *Rc::get_mut_unchecked(&mut x) = kani::any();
+        }
+    }
+
+    #[kani::proof_for_contract(Rc::downcast_unchecked)]
+    fn rc_check_downcast_unchecked() {
+        let x: Rc<dyn Any> = Rc::new(kani::any::<u32>());
+        unsafe {
+            let y = x.clone().downcast_unchecked::<u32>();
+            kani::assert(x.as_ref().downcast_ref::<u32>() == Some(y.as_ref()), "");
         }
     }
 }
